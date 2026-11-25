@@ -5,6 +5,7 @@
 #include "PluginProcessor.h"
 #include "ui/Controls.h"
 #include "ui/OniriqueBar.h"
+#include "ui/SpectrumSmoother.h"
 #if SOLO_LICENCE
  #include "License/LicenseOverlay.h"
 #endif
@@ -28,7 +29,8 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
 
 private:
-    static constexpr int kBins = 160;
+    // l'analyseur d'ONIRIQUE EQ : FFT de 8192 points, 384 points à l'écran lissés en gaussienne de 1/12 d'octave
+    static constexpr int kOrder = 13, kN = 1 << kOrder, kPts = 384;
     float k() const { return (float) getHeight() / 360.0f; }
     float vw() const { return (float) getWidth() / std::max (0.001f, k()); }
     juce::Point<float> toV (juce::Point<float> p) const { return p / k(); }
@@ -43,10 +45,13 @@ private:
     void updateSpectrum();
 
     SoloProcessor& proc;
-    juce::dsp::FFT fft { 11 };
-    juce::dsp::WindowingFunction<float> window { 2048, juce::dsp::WindowingFunction<float>::hann };
-    std::vector<float> fftData = std::vector<float> (4096, 0.0f);
-    std::array<float, kBins> spec {};
+    juce::dsp::FFT fft { kOrder };
+    std::vector<float> window = std::vector<float> ((size_t) kN, 0.0f);
+    float windowGain = 1.0f;
+    std::vector<float> fftData = std::vector<float> ((size_t) (2 * kN), 0.0f);
+    onirique::ui::SpectrumSmoother smoother;
+    double mapFs = 0.0;
+    std::array<float, kPts> spec {};
     float lv[4] { -60.0f, -60.0f, -60.0f, -60.0f }, gr[4] {};
     int dragX = -1, dragB = -1, frame = 0;
     bool moving = false;

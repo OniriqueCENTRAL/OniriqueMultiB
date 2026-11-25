@@ -23,17 +23,21 @@ const float knobX[5] { 185.0f, 388.0f, 590.0f, 792.0f, 995.0f };
 
 juce::String hzText (float v) { return v >= 1000.0f ? juce::String (v / 1000.0f, 2) + " kHz" : juce::String (juce::roundToInt (v)) + " Hz"; }
 
-juce::Path smoothPath (const std::vector<juce::Point<float>>& pts)
+// courbe lisse (Catmull-Rom) à travers les points de l'écran, comme l'analyseur d'ONIRIQUE EQ
+juce::Path smoothPath (const std::vector<juce::Point<float>>& pt)
 {
     juce::Path p;
-    if (pts.empty()) return p;
-    p.startNewSubPath (pts.front());
-    for (size_t i = 1; i < pts.size(); ++i)
+    const int n = (int) pt.size();
+    if (n == 0) return p;
+    p.preallocateSpace (n * 7 + 8);
+    p.startNewSubPath (pt.front());
+    for (int i = 0; i < n - 1; ++i)
     {
-        const auto a = pts[i - 1], b = pts[i];
-        const auto m = (a + b) * 0.5f;
-        p.quadraticTo (a, m);
-        if (i == pts.size() - 1) p.lineTo (b);
+        const auto& p0 = pt[(size_t) std::max (0, i - 1)];
+        const auto& p1 = pt[(size_t) i];
+        const auto& p2 = pt[(size_t) i + 1];
+        const auto& p3 = pt[(size_t) std::min (n - 1, i + 2)];
+        p.cubicTo (p1 + (p2 - p0) / 6.0f, p2 - (p3 - p1) / 6.0f, p2);
     }
     return p;
 }
@@ -50,7 +54,15 @@ void dashed (juce::Graphics& g, const juce::Path& path, float thick, float on, f
 //==============================================================================
 MultiScreen::MultiScreen (SoloProcessor& p) : proc (p)
 {
-    spec.fill (-90.0f);
+    spec.fill (-140.0f);
+    // fenêtre de Hann ; un sinus d'amplitude A lit 20 log10 A (dBFS)
+    double sum = 0.0;
+    for (int i = 0; i < kN; ++i)
+    {
+        window[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) (kN - 1));
+        sum += window[(size_t) i];
+    }
+    windowGain = (float) (2.0 / sum);
     setTooltip (fr ("Glisse les poignées blanches pour déplacer les coupures. Dans une bande, monte ou descends pour régler son seuil "
                     "(Maj : réglage fin). Un clic choisit la bande."));
 }
@@ -63,22 +75,26 @@ void MultiScreen::setBand (int b)
 
 void MultiScreen::updateSpectrum()
 {
-    constexpr int n = 2048;
-    std::fill (fftData.begin(), fftData.end(), 0.0f);
-    proc.readOutput (fftData.data(), n);
-    window.multiplyWithWindowingTable (fftData.data(), (size_t) n);
-    fft.performFrequencyOnlyForwardTransform (fftData.data());
-    const double fs = proc.sampleRate();
-    const float norm = 4.0f / (float) n;   // fenêtre de Hann : gain cohérent 0,5
-    for (int i = 0; i < kBins; ++i)
+    // le spectre de la sortie, lu comme dans ONIRIQUE EQ : chaque point est une moyenne gaussienne de 1/12 d'octave des
+    // bins voisins (pas de plateaux dans les graves), montée vive, retombée douce
+    const double fs = proc.sampleRate() > 0.0 ? proc.sampleRate() : 48000.0;
+    if (std::abs (fs - mapFs) > 0.5) { mapFs = fs; smoother.build (fs, kN, kPts); }
+    proc.readOutput (fftData.data(), kN);
+    for (int i = 0; i < kN; ++i) fftData[(size_t) i] *= window[(size_t) i];
+    std::fill (fftData.begin() + kN, fftData.end(), 0.0f);
+    fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
+    for (int k = 0; k <= kN / 2; ++k)
     {
-        const double f0 = 20.0 * std::pow (1000.0, (double) i / kBins), f1 = 20.0 * std::pow (1000.0, (double) (i + 1) / kBins);
-        const int a = juce::jlimit (1, n / 2 - 1, (int) std::floor (f0 / fs * n)), b = juce::jlimit (a, n / 2 - 1, (int) std::ceil (f1 / fs * n));
-        float m = 0.0f;
-        for (int j = a; j <= b; ++j) m = std::max (m, fftData[(size_t) j]);
-        const float db = 20.0f * std::log10 (m * norm + 1.0e-9f);
+        const float a = fftData[(size_t) k] * windowGain;
+        fftData[(size_t) k] = a * a;                // puissance
+    }
+    std::array<float, kPts> level;
+    smoother.apply (fftData.data(), level);
+    for (int i = 0; i < kPts; ++i)
+    {
+        const float db = level[(size_t) i];
         auto& s = spec[(size_t) i];
-        s = db > s ? s + 0.6f * (db - s) : s + 0.15f * (db - s);
+        s += (db > s ? 0.70f : 0.13f) * (db - s);
     }
 }
 
@@ -172,8 +188,9 @@ void MultiScreen::paint (juce::Graphics& g)
     // le spectre de la sortie
     {
         std::vector<juce::Point<float>> sp;
-        for (int i = 0; i < kBins; ++i)
-            sp.push_back ({ X (20.0f * std::pow (1000.0f, ((float) i + 0.5f) / (float) kBins)),
+        sp.reserve ((size_t) kPts);
+        for (int i = 0; i < kPts; ++i)
+            sp.push_back ({ X (20.0f * std::pow (1000.0f, (float) i / (float) (kPts - 1))),
                             juce::jlimit (60.0f, 330.0f, 70.0f + (-20.0f - spec[(size_t) i]) / 80.0f * 260.0f) });
         auto surface = smoothPath (sp);
         surface.lineTo (sp.back().x, 330.0f);
